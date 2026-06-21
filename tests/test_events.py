@@ -213,6 +213,7 @@ def test_mesh_events_constants():
     assert MeshEvents.NEW_CHANNEL_MESSAGE == "mesh.channel.message.new"
     assert MeshEvents.CHANNEL_UPDATED == "mesh.channel.updated"
     assert MeshEvents.NODE_DISCOVERED == "mesh.network.node_discovered"
+    assert MeshEvents.TRACE_RECEIVED == "mesh.network.trace_received"
     assert MeshEvents.SIGNAL_STRENGTH_UPDATED == "mesh.network.signal_updated"
     assert MeshEvents.NODE_STARTED == "mesh.system.node_started"
     assert MeshEvents.NODE_STOPPED == "mesh.system.node_stopped"

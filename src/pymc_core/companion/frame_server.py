@@ -55,6 +55,7 @@ from .constants import (
     CMD_SEND_TELEMETRY_REQ,
     CMD_SEND_TRACE_PATH,
     CMD_SEND_TXT_MSG,
+    CMD_REBOOT,
     CMD_SET_ADVERT_LATLON,
     CMD_SET_ADVERT_NAME,
     CMD_SET_AUTOADD_CONFIG,
@@ -240,6 +241,7 @@ class CompanionFrameServer:
             CMD_ADD_UPDATE_CONTACT: self._cmd_add_update_contact,
             CMD_REMOVE_CONTACT: self._cmd_remove_contact,
             CMD_RESET_PATH: self._cmd_reset_path,
+            CMD_REBOOT: self._cmd_reboot,
             CMD_GET_BATT_AND_STORAGE: self._cmd_get_batt_and_storage,
             CMD_GET_STATS: self._cmd_get_stats,
             CMD_GET_ADVERT_PATH: self._cmd_get_advert_path,
@@ -539,17 +541,72 @@ class CompanionFrameServer:
             )
             _write_push(data)
 
+        def on_rx_log_data(snr: float, rssi: int, raw_bytes: bytes) -> None:
+            self.push_rx_raw(snr=snr, rssi=rssi, raw=raw_bytes)
+
+        def on_trace_received(data: dict) -> None:
+            try:
+                snr = data.get("snr", 0.0)
+                final_snr_byte = max(-128, min(127, int(round(float(snr) * 4))))
+                if final_snr_byte < 0:
+                    final_snr_byte += 256
+                self.push_trace_data(
+                    path_len=len(data.get("trace_path_bytes") or b""),
+                    flags=int(data.get("flags", 0)),
+                    tag=int(data.get("tag", 0)),
+                    auth_code=int(data.get("auth_code", 0)),
+                    path_hashes=bytes(data.get("trace_path_bytes") or b""),
+                    path_snrs=bytes(data.get("path_snrs") or b""),
+                    final_snr_byte=final_snr_byte,
+                )
+            except Exception as e:
+                logger.exception("trace_received callback error: %s", e)
+
+        async def on_node_discovered(data: dict) -> None:
+            try:
+                if "node_type" not in data or (
+                    "pub_key_bytes" not in data and "pub_key" not in data
+                ):
+                    return
+                tag = int(data.get("tag", 0))
+                node_type = int(data.get("node_type", 0)) & 0x0F
+                inbound_snr = data.get("inbound_snr", 0.0)
+                inbound_snr_byte = max(-128, min(127, int(round(float(inbound_snr) * 4))))
+                if inbound_snr_byte < 0:
+                    inbound_snr_byte += 256
+                pub_key = data.get("pub_key_bytes")
+                if pub_key is None:
+                    pub_key_hex = data.get("pub_key") or ""
+                    pub_key = bytes.fromhex(pub_key_hex) if pub_key_hex else b""
+                payload = (
+                    bytes([0x90 | node_type, inbound_snr_byte & 0xFF])
+                    + struct.pack("<I", tag)
+                    + bytes(pub_key)
+                )
+                await self.push_control_data(
+                    snr=data.get("response_snr", 0.0),
+                    rssi=data.get("rssi", 0),
+                    path_len=0,
+                    path_bytes=b"",
+                    payload=payload,
+                )
+            except Exception as e:
+                logger.exception("node_discovered callback error: %s", e)
+
         self.bridge.on_message_received(on_message_received)
         self.bridge.on_channel_message_received(on_channel_message_received)
         self.bridge.on_channel_data_received(on_channel_data_received)
         self.bridge.on_send_confirmed(on_send_confirmed)
+        self.bridge.on_trace_received(on_trace_received)
         self.bridge.on_advert_received(on_advert_received)
+        self.bridge.on_node_discovered(on_node_discovered)
         self.bridge.on_contact_path_updated(on_contact_path_updated)
         self.bridge.on_binary_response(on_binary_response)
         self.bridge.on_path_discovery_response(on_path_discovery_response)
         self.bridge.on_contact_deleted(on_contact_deleted)
         self.bridge.on_contacts_full(on_contacts_full)
         self.bridge.on_raw_data_received(on_raw_data_received)
+        self.bridge.on_rx_log_data(on_rx_log_data)
 
     # -------------------------------------------------------------------------
     # Public push methods (called directly by host application)
@@ -1109,7 +1166,7 @@ class CompanionFrameServer:
             else bytes.fromhex(contact.public_key)
         )
         result = await self.bridge.send_text_message(
-            pubkey, text, txt_type=txt_type, attempt=attempt + 1, wait_for_ack=False
+            pubkey, text, txt_type=txt_type, attempt=attempt, wait_for_ack=False
         )
         if result.success:
             ack = result.expected_ack or 0
@@ -1589,6 +1646,17 @@ class CompanionFrameServer:
         ok = self.bridge.reset_path(pubkey)
         self._write_ok() if ok else self._write_err(ERR_CODE_NOT_FOUND)
 
+    async def _cmd_reboot(self, data: bytes) -> None:
+        """Acknowledge firmware-style reboot requests for Python-backed companions.
+
+        The bridge process owns the Linux SPI/GPIO radio, so actually exiting or
+        rebooting the host here would make RemoteTerm lose the transport. Treat
+        reboot as a soft success; operators can restart the systemd service when
+        a real process/radio reinitialization is needed.
+        """
+        logger.info("Ignoring companion reboot request for Python frame server")
+        self._write_ok()
+
     async def _cmd_get_batt_and_storage(self, data: bytes) -> None:
         millivolts, used_kb, total_kb = self._get_batt_and_storage()
         frame = (
@@ -1763,8 +1831,15 @@ class CompanionFrameServer:
         reserved byte at cmd_frame[1].  We mirror that by using data[1:17].
         """
         if len(data) >= 17:
-            self.bridge.set_flood_scope(data[1:17])
+            key = data[1:17]
+            if key == b"\x00" * 16:
+                logger.info("Clearing flood scope")
+                self.bridge.set_flood_scope(None)
+            else:
+                logger.info("Setting flood scope transport key")
+                self.bridge.set_flood_scope(key)
         else:
+            logger.info("Clearing flood scope")
             self.bridge.set_flood_scope(None)
         self._write_ok()
 
@@ -1917,8 +1992,29 @@ class CompanionFrameServer:
         self._write_frame(bytes([RESP_CODE_PRIVATE_KEY]) + key_bytes)
 
     async def _cmd_import_private_key(self, data: bytes) -> None:
-        """Stub/no-op: private key is set from config; dynamic import may be supported later."""
-        self._write_ok()
+        if len(data) not in (32, 64):
+            self._write_err(ERR_CODE_ILLEGAL_ARG)
+            return
+
+        was_running = bool(getattr(self.bridge, "is_running", False))
+        if was_running and hasattr(self.bridge, "stop"):
+            await self.bridge.stop()
+
+        try:
+            ok = self.bridge.import_private_key(bytes(data))
+        except Exception as e:
+            logger.warning("import_private_key failed: %s", e)
+            ok = False
+
+        if was_running and hasattr(self.bridge, "start"):
+            try:
+                await self.bridge.start()
+            except Exception as e:
+                logger.error("Failed to restart companion after private-key import: %s", e)
+                self._write_err(ERR_CODE_BAD_STATE)
+                return
+
+        self._write_ok() if ok else self._write_err(ERR_CODE_ILLEGAL_ARG)
 
     async def _cmd_set_tuning_params(self, data: bytes) -> None:
         if len(data) < 8:

@@ -220,11 +220,15 @@ class Dispatcher:
             AnonReqResponseHandler(local_identity, contacts, self._log),
         )
 
-        trace_handler = TraceHandler(self._log, core.protocol_response_handler)
+        trace_handler = TraceHandler(
+            self._log,
+            core.protocol_response_handler,
+            event_service=event_service,
+        )
         self.register_handler(TraceHandler.payload_type(), trace_handler)
         self.trace_handler = trace_handler
 
-        control_handler = ControlHandler(self._log)
+        control_handler = ControlHandler(self._log, event_service=event_service)
         self.register_handler(ControlHandler.payload_type(), control_handler)
         self.control_handler = control_handler
 

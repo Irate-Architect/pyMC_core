@@ -1849,6 +1849,8 @@ class CompanionBase(ABC):
                     if applied is not None:
                         await self._fire_callbacks("advert_received", applied)
                 await self._fire_callbacks("node_discovered", data)
+            elif event_type == MeshEvents.TRACE_RECEIVED:
+                await self._fire_callbacks("trace_received", data)
             elif event_type == MeshEvents.TELEMETRY_UPDATED:
                 await self._fire_callbacks("telemetry_response", data)
         except Exception as e:

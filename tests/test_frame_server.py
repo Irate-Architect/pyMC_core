@@ -15,7 +15,10 @@ from pymc_core.companion.constants import (
     MAX_PATH_SIZE,
     PUB_KEY_SIZE,
     PUSH_CODE_ADVERT,
+    PUSH_CODE_CONTROL_DATA,
+    PUSH_CODE_LOG_RX_DATA,
     PUSH_CODE_NEW_ADVERT,
+    PUSH_CODE_TRACE_DATA,
     RESP_CODE_CHANNEL_DATA_RECV,
     RESP_CODE_DEFAULT_FLOOD_SCOPE,
     RESP_CODE_OK,
@@ -152,6 +155,81 @@ class _MockBridgeChannelData:
         return self.default_scope
 
 
+class _MockBridgePushCallbacks:
+    """Minimal bridge for testing frame-server push callback wiring."""
+
+    def __init__(self):
+        self.callbacks = {}
+
+    def clear_push_callbacks(self):
+        self.callbacks.clear()
+
+    def _store_callback(self, name, callback):
+        self.callbacks[name] = callback
+
+    def on_message_received(self, callback):
+        self._store_callback("message_received", callback)
+
+    def on_channel_message_received(self, callback):
+        self._store_callback("channel_message_received", callback)
+
+    def on_channel_data_received(self, callback):
+        self._store_callback("channel_data_received", callback)
+
+    def on_send_confirmed(self, callback):
+        self._store_callback("send_confirmed", callback)
+
+    def on_trace_received(self, callback):
+        self._store_callback("trace_received", callback)
+
+    def on_advert_received(self, callback):
+        self._store_callback("advert_received", callback)
+
+    def on_node_discovered(self, callback):
+        self._store_callback("node_discovered", callback)
+
+    def on_contact_path_updated(self, callback):
+        self._store_callback("contact_path_updated", callback)
+
+    def on_binary_response(self, callback):
+        self._store_callback("binary_response", callback)
+
+    def on_path_discovery_response(self, callback):
+        self._store_callback("path_discovery_response", callback)
+
+    def on_contact_deleted(self, callback):
+        self._store_callback("contact_deleted", callback)
+
+    def on_contacts_full(self, callback):
+        self._store_callback("contacts_full", callback)
+
+    def on_raw_data_received(self, callback):
+        self._store_callback("raw_data_received", callback)
+
+    def on_rx_log_data(self, callback):
+        self._store_callback("rx_log_data", callback)
+
+
+class _MockContactsByPrefix:
+    def __init__(self, contact):
+        self._contact = contact
+
+    def get_by_key_prefix(self, prefix):
+        if self._contact.public_key.startswith(prefix):
+            return self._contact
+        return None
+
+
+class _MockBridgeTextMessage:
+    def __init__(self, contact):
+        self.contacts = _MockContactsByPrefix(contact)
+        self.calls = []
+
+    async def send_text_message(self, pubkey, text, *, txt_type=0, attempt=0, wait_for_ack=True):
+        self.calls.append((pubkey, text, txt_type, attempt, wait_for_ack))
+        return SentResult(success=True, is_flood=True, expected_ack=0xAABBCCDD, timeout_ms=1234)
+
+
 @pytest.mark.asyncio
 async def test_cmd_send_raw_data_valid_writes_ok():
     """Valid CMD_SEND_RAW_DATA -> _write_ok."""
@@ -188,6 +266,24 @@ async def test_cmd_send_channel_data_valid_direct_path():
     assert bridge.calls == [(1, 0x1234, payload, b"\x10\x20", path_len)]
     server._write_ok.assert_called_once()
     server._write_err.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cmd_send_txt_msg_preserves_attempt_byte():
+    """CMD_SEND_TXT_MSG passes attempt through unchanged, matching firmware."""
+    contact = Contact(public_key=bytes(range(32)), name="Alice")
+    bridge = _MockBridgeTextMessage(contact)
+    server = CompanionFrameServer(bridge, "hash", port=0)
+    frames = []
+    server._write_frame = lambda frame: frames.append(frame)
+    server._write_err = Mock()
+
+    data = bytes([0, 2]) + b"\x00\x00\x00\x00" + contact.public_key[:6] + b"hello"
+    await server._cmd_send_txt_msg(data)
+
+    assert bridge.calls == [(contact.public_key, "hello", 0, 2, False)]
+    server._write_err.assert_not_called()
+    assert frames
 
 
 @pytest.mark.asyncio
@@ -430,6 +526,86 @@ async def test_push_rx_raw_enqueues_frame():
     frame = server._write_queue.get_nowait()
     assert frame[0] == 0x3E  # FRAME_OUTBOUND_PREFIX
     assert frame[3] == 0x88  # PUSH_CODE_LOG_RX_DATA
+
+
+def test_rx_log_data_callback_pushes_raw_rx_frame():
+    """Companion rx_log_data callback is wired to PUSH_CODE_LOG_RX_DATA."""
+    bridge = _MockBridgePushCallbacks()
+    server = CompanionFrameServer(bridge, "hash", port=0)
+    server._write_queue = asyncio.Queue(maxsize=256)
+    server._setup_push_callbacks()
+
+    bridge.callbacks["rx_log_data"](-5.0, -100, b"abc")
+
+    assert not server._write_queue.empty()
+    frame = server._write_queue.get_nowait()
+    assert frame[0] == 0x3E  # FRAME_OUTBOUND_PREFIX
+    assert frame[3] == PUSH_CODE_LOG_RX_DATA
+    assert frame[6:] == b"abc"
+
+
+def test_trace_received_callback_pushes_trace_data_frame():
+    """Companion trace_received callback is wired to PUSH_CODE_TRACE_DATA."""
+    bridge = _MockBridgePushCallbacks()
+    server = CompanionFrameServer(bridge, "hash", port=0)
+    server._write_queue = asyncio.Queue(maxsize=256)
+    server._setup_push_callbacks()
+
+    bridge.callbacks["trace_received"](
+        {
+            "tag": 0x11111111,
+            "auth_code": 0x22222222,
+            "flags": 0,
+            "trace_path_bytes": b"\xFA",
+            "path_snrs": b"\x10",
+            "snr": 9.0,
+        }
+    )
+
+    assert not server._write_queue.empty()
+    frame = server._write_queue.get_nowait()
+    assert frame[0] == 0x3E  # FRAME_OUTBOUND_PREFIX
+    assert frame[3] == PUSH_CODE_TRACE_DATA
+    assert frame[4] == 0  # reserved
+    assert frame[5] == 1  # path byte length
+    assert frame[6] == 0  # flags: one-byte hashes
+    assert frame[7:11] == struct.pack("<I", 0x11111111)
+    assert frame[11:15] == struct.pack("<I", 0x22222222)
+    assert frame[15] == 0xFA
+    assert frame[16] == 0x10
+    assert frame[17] == 36  # final SNR, encoded as dB * 4
+
+
+@pytest.mark.asyncio
+async def test_node_discovered_callback_pushes_control_data_frame():
+    """Discovery responses are forwarded as PUSH_CODE_CONTROL_DATA."""
+    bridge = _MockBridgePushCallbacks()
+    server = CompanionFrameServer(bridge, "hash", port=0)
+    server._write_queue = asyncio.Queue(maxsize=256)
+    server._setup_push_callbacks()
+
+    await bridge.callbacks["node_discovered"](
+        {
+            "tag": 0x12345678,
+            "node_type": 2,
+            "inbound_snr": 4.0,
+            "response_snr": 9.0,
+            "rssi": -99,
+            "pub_key_bytes": bytes([0x11] * 32),
+        }
+    )
+
+    assert not server._write_queue.empty()
+    frame = server._write_queue.get_nowait()
+    assert frame[0] == 0x3E  # FRAME_OUTBOUND_PREFIX
+    assert frame[3] == PUSH_CODE_CONTROL_DATA
+    assert frame[4] == 36  # local response SNR, encoded as dB * 4
+    assert frame[5] == 157  # -99 as unsigned int8
+    assert frame[6] == 0  # zero-hop control packet
+    assert frame[7] == 0x92  # DISCOVER_RESP + repeater node type
+    assert frame[8] == 16  # remote inbound SNR, encoded as dB * 4
+    assert frame[9:13] == struct.pack("<I", 0x12345678)
+    assert frame[13:45] == bytes([0x11] * 32)
 
 
 @pytest.mark.asyncio

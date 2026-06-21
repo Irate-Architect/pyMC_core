@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Optional
 from ...hardware.signal_utils import snr_register_to_db
 from ...protocol import Packet
 from ...protocol.constants import PAYLOAD_TYPE_CONTROL
+from ..events import MeshEvents
 
 # Control packet type constants (upper 4 bits of first byte)
 CTL_TYPE_NODE_DISCOVER_REQ = 0x80  # Discovery request
@@ -28,6 +29,7 @@ class ControlHandler:
         self,
         log_fn: Callable[[str], None],
         debug_log_fn: Optional[Callable[[str], None]] = None,
+        event_service: Optional[Any] = None,
     ):
         """Initialize control handler.
 
@@ -40,6 +42,7 @@ class ControlHandler:
         """
         self._log = log_fn
         self._debug_log = debug_log_fn if debug_log_fn is not None else log_fn
+        self.event_service = event_service
 
         # Callbacks for discovery responses
         self._response_callbacks: Dict[int, Callable[[Dict[str, Any]], None]] = {}
@@ -198,6 +201,12 @@ class ControlHandler:
                     )
             else:
                 self._debug_log(f"[ControlHandler] No callback waiting for tag 0x{tag:08X}")
+
+            if self.event_service:
+                try:
+                    self.event_service.publish_sync(MeshEvents.NODE_DISCOVERED, response_data)
+                except Exception as e:
+                    self._log(f"[ControlHandler] Failed to publish discovery response: {e}")
 
             return response_data
 

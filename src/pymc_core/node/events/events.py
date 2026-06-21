@@ -22,6 +22,7 @@ class MeshEvents:
 
     # Network events
     NODE_DISCOVERED = "mesh.network.node_discovered"
+    TRACE_RECEIVED = "mesh.network.trace_received"
     SIGNAL_STRENGTH_UPDATED = "mesh.network.signal_updated"
 
     # System events

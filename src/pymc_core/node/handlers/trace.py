@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ...protocol import Packet
 from ...protocol.constants import PAYLOAD_TYPE_TRACE
 from ...protocol.packet_utils import PathUtils
+from ..events import MeshEvents
 
 
 class TraceHandler:
@@ -19,9 +20,15 @@ class TraceHandler:
     They contain tag, auth_code, flags, and trace path information with SNR data.
     """
 
-    def __init__(self, log_fn: Callable[[str], None], protocol_response_handler=None):
+    def __init__(
+        self,
+        log_fn: Callable[[str], None],
+        protocol_response_handler=None,
+        event_service: Optional[Any] = None,
+    ):
         self._log = log_fn
         self._protocol_response_handler = protocol_response_handler
+        self.event_service = event_service
 
         # Callbacks for trace responses
         self._response_callbacks: Dict[int, Callable[[bool, str, Dict[str, Any]], None]] = {}
@@ -51,6 +58,8 @@ class TraceHandler:
             # Add signal strength information from the received packet
             parsed_data["snr"] = pkt._snr
             parsed_data["rssi"] = pkt._rssi
+            path_snr_count = parsed_data.get("path_hop_count", 0)
+            parsed_data["path_snrs"] = bytes((pkt.path or bytearray())[:path_snr_count])
 
             # Log the parsed trace data
             self._log(
@@ -77,10 +86,11 @@ class TraceHandler:
                     self._log(f"[TraceHandler] Called response callback for 0x{src_hash:02X}")
             else:
                 src_hash_str = f"0x{src_hash:02X}" if src_hash is not None else "0x00"
-                self._log(
-                    f"[TraceHandler] No callback waiting for trace response "
-                    f"(src_hash={src_hash_str})"
-                )
+                if not self.event_service:
+                    self._log(
+                        f"[TraceHandler] No callback waiting for trace response "
+                        f"(src_hash={src_hash_str})"
+                    )
 
             # Always forward to protocol response handler if available for broader integration
             if self._protocol_response_handler and hasattr(
@@ -97,6 +107,12 @@ class TraceHandler:
                             f"[TraceHandler] Forwarded to protocol response handler "
                             f"for 0x{contact_hash:02X}"
                         )
+
+            if self.event_service:
+                try:
+                    self.event_service.publish_sync(MeshEvents.TRACE_RECEIVED, parsed_data)
+                except Exception as e:
+                    self._log(f"[TraceHandler] Failed to publish trace response: {e}")
 
             return parsed_data
 

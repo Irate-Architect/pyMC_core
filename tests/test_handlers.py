@@ -4,11 +4,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# from pymc_core.node.events import MeshEvents  # Not currently used
+from pymc_core.node.events import MeshEvents
 from pymc_core.node.handlers import (
     AckHandler,
     AdvertHandler,
     BaseHandler,
+    ControlHandler,
     GroupTextHandler,
     LoginResponseHandler,
     PathHandler,
@@ -65,6 +66,33 @@ class MockEventService:
     def __init__(self):
         self.publish = AsyncMock()
         self.publish_sync = MagicMock()
+
+
+@pytest.mark.asyncio
+async def test_control_discovery_response_publishes_node_discovered_event():
+    event_service = MockEventService()
+    handler = ControlHandler(MagicMock(), event_service=event_service)
+    pkt = Packet()
+    pkt.path_len = 0
+    pkt.payload = bytearray(
+        bytes([0x92, 16]) + struct.pack("<I", 0x12345678) + bytes([0x11] * 32)
+    )
+    pkt.payload_len = len(pkt.payload)
+    pkt._snr = 9.0
+    pkt._rssi = -99
+
+    result = await handler(pkt)
+
+    assert result is not None
+    event_service.publish_sync.assert_called_once()
+    event_type, event_data = event_service.publish_sync.call_args.args
+    assert event_type == MeshEvents.NODE_DISCOVERED
+    assert event_data["tag"] == 0x12345678
+    assert event_data["node_type"] == 2
+    assert event_data["inbound_snr"] == 4.0
+    assert event_data["response_snr"] == 9.0
+    assert event_data["rssi"] == -99
+    assert event_data["pub_key_bytes"] == bytes([0x11] * 32)
 
 
 # Base Handler Tests
@@ -667,6 +695,30 @@ class TestTraceHandler:
         s = self.handler._format_trace_response(parsed)
         assert "0x0102" in s
         assert "path=[0x0102]" in s
+
+    @pytest.mark.asyncio
+    async def test_trace_response_publishes_trace_received_event(self):
+        event_service = MockEventService()
+        handler = TraceHandler(self.log_fn, event_service=event_service)
+        pkt = Packet()
+        pkt.payload = bytearray(struct.pack("<IIB", 0x11111111, 0x22222222, 0x00) + b"\xFA")
+        pkt.payload_len = len(pkt.payload)
+        pkt.path = bytearray([16])
+        pkt.path_len = 1
+        pkt._snr = 9.0
+        pkt._rssi = -99
+
+        result = await handler(pkt)
+
+        assert result is not None
+        event_service.publish_sync.assert_called_once()
+        event_type, event_data = event_service.publish_sync.call_args.args
+        assert event_type == MeshEvents.TRACE_RECEIVED
+        assert event_data["tag"] == 0x11111111
+        assert event_data["auth_code"] == 0x22222222
+        assert event_data["trace_path_bytes"] == b"\xFA"
+        assert event_data["path_snrs"] == b"\x10"
+        assert event_data["snr"] == 9.0
 
 
 # Integration Tests
